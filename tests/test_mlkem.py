@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from mlkem import cli
+from mlkem.audit import LOW_ORDER_POINTS, run_audit
 from mlkem.encoding import (
     byte_decode,
     byte_encode,
@@ -19,10 +20,13 @@ from mlkem.encoding import (
 from mlkem.kem import (
     decaps_internal,
     encaps_internal,
+    expand_decapsulation_key,
     keygen_internal,
+    keygen_seed,
     ml_kem_decaps,
     ml_kem_encaps,
     ml_kem_keygen,
+    validate_decapsulation_key,
     validate_encapsulation_key,
 )
 from mlkem.kpke import kpke_decrypt, kpke_encrypt, kpke_keygen
@@ -35,8 +39,36 @@ from mlkem.ntt import (
     poly_add,
 )
 from mlkem.params import INV_128, ML_KEM_512, ML_KEM_768, ML_KEM_1024, N, Q, ZETA
-from mlkem.sampling import j_hash, prf, sample_ntt, sample_poly_cbd
-from mlkem.vault import inspect_bytes, open_bytes, seal_bytes
+from mlkem.sampling import h_hash, j_hash, prf, sample_ntt, sample_poly_cbd
+from mlkem.vault import (
+    CHUNK_HDR,
+    DEK_BYTES,
+    HEADER_V2,
+    RECIPIENT_HDR,
+    TAG_BYTES,
+    inspect_bytes,
+    open_bytes,
+    seal_bytes,
+    seal_bytes_multi,
+    seal_v1_bytes,
+)
+from mlkem.x25519 import clamp_scalar, x25519, x25519_base, x25519_shared
+from mlkem.xwing import (
+    XWING_CT_BYTES,
+    XWING_LABEL,
+    XWING_PK_BYTES,
+    XWING_SK_BYTES,
+    XWING_SK_SEED_BYTES,
+    XWING_SS_BYTES,
+    xwing_combiner,
+    xwing_decaps,
+    xwing_encaps,
+    xwing_encaps_derand,
+    xwing_keygen,
+    xwing_keygen_derand,
+)
+
+VECTORS_DIR = Path(__file__).resolve().parent / "vectors"
 
 
 def _schoolbook_negacyclic_mul(a: list[int], b: list[int]) -> list[int]:
@@ -175,6 +207,40 @@ class TestSampling(unittest.TestCase):
         self.assertEqual(poly3[0], Q - 3)
 
 
+class TestNISTACVPVectors(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.data = json.loads((VECTORS_DIR / "nist_fips203_acvp.json").read_text(encoding="utf-8"))
+
+    def test_acvp_keygen_all_levels(self) -> None:
+        self.assertEqual(len(self.data["keyGen"]), 3)
+        for tc in self.data["keyGen"]:
+            ek, dk = keygen_internal(
+                bytes.fromhex(tc["d"]), bytes.fromhex(tc["z"]), tc["parameterSet"]
+            )
+            self.assertEqual(ek.hex().upper(), tc["ek"].upper())
+            self.assertEqual(dk.hex().upper(), tc["dk"].upper())
+
+    def test_acvp_encapsulation_all_levels(self) -> None:
+        cases = [tc for tc in self.data["encapDecap"] if tc["function"] == "encapsulation"]
+        self.assertEqual(len(cases), 3)
+        for tc in cases:
+            ss, ct = encaps_internal(
+                bytes.fromhex(tc["ek"]), bytes.fromhex(tc["m"]), tc["parameterSet"]
+            )
+            self.assertEqual(ct.hex().upper(), tc["c"].upper())
+            self.assertEqual(ss.hex().upper(), tc["k"].upper())
+
+    def test_acvp_decapsulation_and_implicit_rejection_all_levels(self) -> None:
+        cases = [tc for tc in self.data["encapDecap"] if tc["function"] == "decapsulation"]
+        self.assertEqual(len(cases), 6)
+        for tc in cases:
+            ss = decaps_internal(
+                bytes.fromhex(tc["dk"]), bytes.fromhex(tc["c"]), tc["parameterSet"]
+            )
+            self.assertEqual(ss.hex().upper(), tc["k"].upper())
+
+
 class TestMLKEM(unittest.TestCase):
     def test_parameter_sizes_exact(self) -> None:
         expected = [
@@ -194,6 +260,17 @@ class TestMLKEM(unittest.TestCase):
             self.assertEqual(len(ct), ct_sz)
             self.assertEqual(len(ss), ss_sz)
 
+    def test_seed_key_expand_matches_keygen_internal(self) -> None:
+        seed = keygen_seed()
+        self.assertEqual(len(seed), 64)
+        for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
+            ek1, dk1 = expand_decapsulation_key(seed, params)
+            ek2, dk2 = keygen_internal(seed[:32], seed[32:], params)
+            self.assertEqual(ek1, ek2)
+            self.assertEqual(dk1, dk2)
+        with self.assertRaises(ValueError):
+            expand_decapsulation_key(seed[:-1], ML_KEM_768)
+
     def test_kpke_roundtrip_all_levels(self) -> None:
         for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
             d = bytes([params.param_id]) * 32
@@ -206,20 +283,17 @@ class TestMLKEM(unittest.TestCase):
     def test_roundtrip_ml_kem_512(self) -> None:
         ek, dk = ml_kem_keygen(ML_KEM_512)
         ss_enc, ct = ml_kem_encaps(ek, ML_KEM_512)
-        ss_dec = ml_kem_decaps(dk, ct, ML_KEM_512)
-        self.assertEqual(ss_enc, ss_dec)
+        self.assertEqual(ss_enc, ml_kem_decaps(dk, ct, ML_KEM_512))
 
     def test_roundtrip_ml_kem_768(self) -> None:
         ek, dk = ml_kem_keygen(ML_KEM_768)
         ss_enc, ct = ml_kem_encaps(ek, ML_KEM_768)
-        ss_dec = ml_kem_decaps(dk, ct, ML_KEM_768)
-        self.assertEqual(ss_enc, ss_dec)
+        self.assertEqual(ss_enc, ml_kem_decaps(dk, ct, ML_KEM_768))
 
     def test_roundtrip_ml_kem_1024(self) -> None:
         ek, dk = ml_kem_keygen(ML_KEM_1024)
         ss_enc, ct = ml_kem_encaps(ek, ML_KEM_1024)
-        ss_dec = ml_kem_decaps(dk, ct, ML_KEM_1024)
-        self.assertEqual(ss_enc, ss_dec)
+        self.assertEqual(ss_enc, ml_kem_decaps(dk, ct, ML_KEM_1024))
 
     def test_determinism_with_fixed_seeds(self) -> None:
         d = bytes(range(32))
@@ -256,13 +330,40 @@ class TestMLKEM(unittest.TestCase):
         for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
             ek, _ = ml_kem_keygen(params)
             bad = bytearray(ek)
-            # 12-bit value 3329 = 0x0D01 in little-endian packing
             bad[0] = Q & 0xFF
             bad[1] = (bad[1] & 0xF0) | ((Q >> 8) & 0x0F)
             with self.assertRaises(ValueError):
                 validate_encapsulation_key(bytes(bad), params)
             with self.assertRaises(ValueError):
                 ml_kem_encaps(bytes(bad), params)
+
+    def test_reject_dk_with_bad_dk_pke_coefficient(self) -> None:
+        for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
+            ek, dk = ml_kem_keygen(params)
+            _, ct = ml_kem_encaps(ek, params)
+            bad_dk = bytearray(dk)
+            bad_dk[0] = Q & 0xFF
+            bad_dk[1] = (bad_dk[1] & 0xF0) | ((Q >> 8) & 0x0F)
+            with self.assertRaises(ValueError):
+                validate_decapsulation_key(bytes(bad_dk), params)
+            with self.assertRaises(ValueError):
+                ml_kem_decaps(bytes(bad_dk), ct, params)
+
+    def test_reject_dk_with_bad_ek_coefficient_even_with_valid_hash(self) -> None:
+        for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
+            ek, dk = ml_kem_keygen(params)
+            _, ct = ml_kem_encaps(ek, params)
+            pke_len = params.dk_pke_bytes
+            ek_end = pke_len + params.ek_bytes
+            bad_dk = bytearray(dk)
+            bad_dk[pke_len] = Q & 0xFF
+            bad_dk[pke_len + 1] = (bad_dk[pke_len + 1] & 0xF0) | ((Q >> 8) & 0x0F)
+            new_h_ek = h_hash(bytes(bad_dk[pke_len:ek_end]))
+            bad_dk[ek_end : ek_end + 32] = new_h_ek
+            with self.assertRaises(ValueError):
+                validate_decapsulation_key(bytes(bad_dk), params)
+            with self.assertRaises(ValueError):
+                ml_kem_decaps(bytes(bad_dk), ct, params)
 
     def test_reject_invalid_dk_and_wrong_lengths(self) -> None:
         ek, dk = ml_kem_keygen(ML_KEM_768)
@@ -277,80 +378,311 @@ class TestMLKEM(unittest.TestCase):
             ml_kem_decaps(dk, ct[:-1], ML_KEM_768)
 
 
+class TestX25519(unittest.TestCase):
+    def test_rfc7748_section_5_2_vectors(self) -> None:
+        k1 = bytes.fromhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+        u1 = bytes.fromhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+        self.assertEqual(
+            x25519(k1, u1).hex(),
+            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        )
+        k2 = bytes.fromhex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+        u2 = bytes.fromhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+        self.assertEqual(
+            x25519(k2, u2).hex(),
+            "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+        )
+
+    def test_rfc7748_section_5_2_iterated(self) -> None:
+        k = bytes.fromhex("09" + "00" * 31)
+        u = k
+        for i in range(1, 1001):
+            res = x25519(k, u)
+            u = k
+            k = res
+            if i == 1:
+                self.assertEqual(
+                    k.hex(),
+                    "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+                )
+            if i == 1000:
+                self.assertEqual(
+                    k.hex(),
+                    "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51",
+                )
+
+    def test_rfc7748_section_6_1_exchange(self) -> None:
+        a_sk = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        b_sk = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        a_pk = x25519_base(a_sk)
+        b_pk = x25519_base(b_sk)
+        self.assertEqual(
+            a_pk.hex(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        )
+        self.assertEqual(
+            b_pk.hex(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        )
+        ss_a = x25519_shared(a_sk, b_pk)
+        ss_b = x25519_shared(b_sk, a_pk)
+        self.assertEqual(ss_a, ss_b)
+        self.assertEqual(
+            ss_a.hex(), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        )
+
+    def test_x25519_clamping_and_low_order_rejection(self) -> None:
+        raw = bytes([0xFF] * 32)
+        clamped = clamp_scalar(raw)
+        self.assertEqual(clamped[0] & 0x07, 0)
+        self.assertEqual(clamped[31] & 0xC0, 0x40)
+        sk = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        for pt in LOW_ORDER_POINTS:
+            self.assertEqual(x25519(sk, pt), bytes(32))
+            with self.assertRaises(ValueError):
+                x25519_shared(sk, pt)
+
+
+class TestXWing(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vectors = json.loads(
+            (VECTORS_DIR / "xwing_cfrg_vectors.json").read_text(encoding="utf-8")
+        )
+
+    def test_official_cfrg_vectors(self) -> None:
+        self.assertEqual(len(self.vectors), 3)
+        for tc in self.vectors:
+            seed = bytes.fromhex(tc["seed"])
+            eseed = bytes.fromhex(tc["eseed"])
+            exp_pk = bytes.fromhex(tc["pk"])
+            exp_ct = bytes.fromhex(tc["ct"])
+            exp_ss = bytes.fromhex(tc["ss"])
+            pk, sk = xwing_keygen_derand(seed)
+            self.assertEqual(pk, exp_pk)
+            ss, ct = xwing_encaps_derand(pk, eseed)
+            self.assertEqual(ct, exp_ct)
+            self.assertEqual(ss, exp_ss)
+            self.assertEqual(xwing_decaps(sk, ct), exp_ss)
+            self.assertEqual(xwing_decaps(seed, ct), exp_ss)
+
+    def test_xwing_sizes_and_roundtrip(self) -> None:
+        pk, sk = xwing_keygen()
+        self.assertEqual(len(pk), XWING_PK_BYTES)
+        self.assertEqual(len(sk), XWING_SK_BYTES)
+        ss_enc, ct = xwing_encaps(pk)
+        self.assertEqual(len(ct), XWING_CT_BYTES)
+        self.assertEqual(len(ss_enc), XWING_SS_BYTES)
+        self.assertEqual(xwing_decaps(sk, ct), ss_enc)
+
+    def test_xwing_implicit_rejection_and_ct_tampering(self) -> None:
+        pk, sk = xwing_keygen()
+        ss, ct = xwing_encaps(pk)
+        bad_m = bytearray(ct)
+        bad_m[0] ^= 0x01
+        rej_m = xwing_decaps(sk, bytes(bad_m))
+        self.assertEqual(len(rej_m), 32)
+        self.assertNotEqual(rej_m, ss)
+
+        bad_x = bytearray(ct)
+        bad_x[-1] ^= 0x01
+        rej_x = xwing_decaps(sk, bytes(bad_x))
+        self.assertEqual(len(rej_x), 32)
+        self.assertNotEqual(rej_x, ss)
+
+    def test_xwing_combiner_label_and_validation(self) -> None:
+        self.assertEqual(XWING_LABEL, b"\x5c\x2e\x2f\x2f\x5e\x5c")
+        s1 = bytes([1]) * 32
+        s2 = bytes([2]) * 32
+        c = bytes([3]) * 32
+        p = bytes([4]) * 32
+        self.assertEqual(len(xwing_combiner(s1, s2, c, p)), 32)
+        self.assertNotEqual(xwing_combiner(s1, s2, c, p), xwing_combiner(s2, s1, c, p))
+        with self.assertRaises(ValueError):
+            xwing_combiner(s1[:-1], s2, c, p)
+        with self.assertRaises(ValueError):
+            xwing_decaps(bytes(XWING_SK_SEED_BYTES - 1), bytes(XWING_CT_BYTES))
+
+
 class TestVaultAndCLI(unittest.TestCase):
-    def test_vault_seal_open_various_payloads(self) -> None:
+    def test_vault_v2_seal_open_various_payloads_and_xwing(self) -> None:
         payloads = [
             b"",
             b"\x00\xff\x01\xfeML-KEM payload\x00",
-            os.urandom(12500),
+            os.urandom(140000),
         ]
         for params in (ML_KEM_512, ML_KEM_768, ML_KEM_1024):
             ek, dk = ml_kem_keygen(params)
             for data in payloads:
-                sealed = seal_bytes(data, ek, params)
-                self.assertEqual(open_bytes(sealed, dk), data)
+                sealed = seal_bytes(data, ek, params, aad=b"v2-meta")
+                self.assertEqual(open_bytes(sealed, dk, aad=b"v2-meta"), data)
+        pk, sk = xwing_keygen()
+        data = os.urandom(70000)
+        sealed = seal_bytes(data, pk, aad=b"xwing-aad")
+        info = inspect_bytes(sealed)
+        self.assertEqual(info["format"], "MLKMV2")
+        self.assertEqual(info["algorithm"], "X-Wing")
+        self.assertEqual(open_bytes(sealed, sk, aad=b"xwing-aad"), data)
 
-    def test_vault_detects_tampering_anywhere(self) -> None:
+    def test_vault_v2_multi_recipient_3_open_4th_fails(self) -> None:
+        ek1, dk1 = ml_kem_keygen(ML_KEM_512)
+        ek2, dk2 = ml_kem_keygen(ML_KEM_768)
+        pk3, sk3 = xwing_keygen()
+        _, dk4 = ml_kem_keygen(ML_KEM_768)
+        payload = os.urandom(10000)
+        aad = b"group-doc-42"
+        sealed = seal_bytes_multi(payload, [ek1, ek2, pk3], aad=aad)
+        info = inspect_bytes(sealed)
+        self.assertEqual(info["format"], "MLKMV2")
+        self.assertEqual(info["recipient_count"], 3)
+        self.assertEqual(info["algorithm"], "MULTI")
+        self.assertEqual(open_bytes(sealed, dk1, aad=aad), payload)
+        self.assertEqual(open_bytes(sealed, dk2, aad=aad), payload)
+        self.assertEqual(open_bytes(sealed, sk3, aad=aad), payload)
+        with self.assertRaises(ValueError):
+            open_bytes(sealed, dk4, aad=aad)
+
+    def test_vault_v2_rejects_aad_tampering_and_recipient_commit_tampering(self) -> None:
         ek, dk = ml_kem_keygen(ML_KEM_768)
-        data = b"confidential binary record" * 8
-        sealed = seal_bytes(data, ek, ML_KEM_768)
-        info = inspect_bytes(sealed)
-        positions = [
-            info["header_bytes"],
-            info["header_bytes"] + 17,
-            info["header_bytes"] + info["ct_bytes"] + 5,
-            len(sealed) - 1,
-        ]
-        for pos in positions:
-            tampered = bytearray(sealed)
-            tampered[pos] ^= 0x01
-            with self.assertRaises(ValueError):
-                open_bytes(bytes(tampered), dk)
+        sealed = seal_bytes(b"secret record", ek, ML_KEM_768, aad=b"alpha")
+        with self.assertRaises(ValueError):
+            open_bytes(sealed, dk, aad=b"alphb")
+        with self.assertRaises(ValueError):
+            open_bytes(sealed, dk, aad=b"alpha-longer")
+        with self.assertRaises(ValueError):
+            open_bytes(sealed, dk)
 
-    def test_vault_inspect_metadata(self) -> None:
-        ek, _ = ml_kem_keygen(ML_KEM_1024)
-        payload = b"metadata check"
-        sealed = seal_bytes(payload, ek, ML_KEM_1024)
-        info = inspect_bytes(sealed)
+        tampered = bytearray(sealed)
+        commit_pos = HEADER_V2.size + RECIPIENT_HDR.size + ML_KEM_768.ct_bytes + DEK_BYTES
+        tampered[commit_pos] ^= 0x01
+        with self.assertRaises(ValueError):
+            open_bytes(bytes(tampered), dk, aad=b"alpha")
+
+    def test_vault_v2_rejects_truncated_reordered_and_trailing_chunks(self) -> None:
+        ek, dk = ml_kem_keygen(ML_KEM_768)
+        payload = os.urandom(2500)
+        sealed = seal_bytes(payload, ek, ML_KEM_768, chunk_size=1024)
+        rec_end = HEADER_V2.size + RECIPIENT_HDR.size + ML_KEM_768.ct_bytes + DEK_BYTES + TAG_BYTES
+
+        chunks: list[bytes] = []
+        pos = rec_end
+        while pos < len(sealed):
+            _, _, clen = CHUNK_HDR.unpack_from(sealed, pos)
+            end = pos + CHUNK_HDR.size + clen + TAG_BYTES
+            chunks.append(sealed[pos:end])
+            pos = end
+        self.assertEqual(len(chunks), 3)
+
+        truncated = sealed[: rec_end + len(chunks[0])]
+        with self.assertRaises(ValueError):
+            open_bytes(truncated, dk)
+
+        reordered = sealed[:rec_end] + chunks[1] + chunks[0] + chunks[2]
+        with self.assertRaises(ValueError):
+            open_bytes(reordered, dk)
+
+        trailing = sealed + b"\x00"
+        with self.assertRaises(ValueError):
+            open_bytes(trailing, dk)
+
+    def test_vault_v1_backward_compatibility(self) -> None:
+        ek, dk = ml_kem_keygen(ML_KEM_768)
+        payload = b"legacy MLKMV1 payload" * 10
+        v1_blob = seal_v1_bytes(payload, ek, ML_KEM_768)
+        info = inspect_bytes(v1_blob)
         self.assertEqual(info["format"], "MLKMV1")
-        self.assertEqual(info["algorithm"], "ML-KEM-1024")
-        self.assertEqual(info["ct_bytes"], ML_KEM_1024.ct_bytes)
-        self.assertEqual(info["payload_bytes"], len(payload))
-        self.assertEqual(info["total_bytes"], len(sealed))
+        self.assertEqual(info["algorithm"], "ML-KEM-768")
+        self.assertEqual(open_bytes(v1_blob, dk), payload)
+        with self.assertRaises(ValueError):
+            open_bytes(v1_blob, dk, aad=b"unsupported")
 
-    def test_cli_end_to_end(self) -> None:
+    def test_cli_end_to_end_and_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            prefix = tmp_path / "alice"
+            alice = tmp_path / "alice"
+            bob = tmp_path / "bob"
+            seed_path = tmp_path / "alice.seed"
             src = tmp_path / "input.bin"
             sealed = tmp_path / "input.vault"
             restored = tmp_path / "output.bin"
             ct_path = tmp_path / "shared.ct"
             ss1_path = tmp_path / "ss1.bin"
             ss2_path = tmp_path / "ss2.bin"
-            src.write_bytes(os.urandom(5000))
+            src.write_bytes(os.urandom(70000))
 
-            with redirect_stdout(io.StringIO()):
-                rc = cli.main(["keygen", "--alg", "ML-KEM-768", "--out-prefix", str(prefix)])
-            self.assertEqual(rc, 0)
-            dk_mode = stat.S_IMODE(Path(f"{prefix}.dk").stat().st_mode)
-            self.assertEqual(dk_mode, 0o600)
+            ss1_path.write_bytes(b"preexisting")
+            os.chmod(ss1_path, 0o644)
 
             with redirect_stdout(io.StringIO()):
                 rc = cli.main(
-                    ["encaps", "--ek", f"{prefix}.ek", "--ct", str(ct_path), "--ss", str(ss1_path)]
+                    [
+                        "keygen",
+                        "--alg",
+                        "ML-KEM-768",
+                        "--out-prefix",
+                        str(alice),
+                        "--seed",
+                        str(seed_path),
+                    ]
                 )
             self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(Path(f"{alice}.dk").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(seed_path.stat().st_mode), 0o600)
+            self.assertEqual(seed_path.stat().st_size, 64)
+
             with redirect_stdout(io.StringIO()):
+                rc = cli.main(["keygen", "--alg", "X-Wing", "--out-prefix", str(bob)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(Path(f"{bob}.dk").stat().st_mode), 0o600)
+
+            enc_out = io.StringIO()
+            with redirect_stdout(enc_out):
                 rc = cli.main(
-                    ["decaps", "--dk", f"{prefix}.dk", "--ct", str(ct_path), "--ss", str(ss2_path)]
+                    ["encaps", "--ek", f"{alice}.ek", "--ct", str(ct_path), "--ss", str(ss1_path)]
                 )
             self.assertEqual(rc, 0)
+            self.assertNotIn("ss=", enc_out.getvalue())
+            self.assertEqual(stat.S_IMODE(ss1_path.stat().st_mode), 0o600)
+
+            dec_out = io.StringIO()
+            with redirect_stdout(dec_out):
+                rc = cli.main(
+                    ["decaps", "--dk", f"{alice}.dk", "--ct", str(ct_path), "--ss", str(ss2_path)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("ss=", dec_out.getvalue())
             self.assertEqual(ss1_path.read_bytes(), ss2_path.read_bytes())
 
+            show_out = io.StringIO()
+            with redirect_stdout(show_out):
+                rc = cli.main(
+                    [
+                        "decaps",
+                        "--dk",
+                        f"{alice}.dk",
+                        "--ct",
+                        str(ct_path),
+                        "--ss",
+                        str(ss2_path),
+                        "--show-secret",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn(ss1_path.read_bytes().hex(), show_out.getvalue())
+
             with redirect_stdout(io.StringIO()):
                 rc = cli.main(
-                    ["seal", "--ek", f"{prefix}.ek", "--in", str(src), "--out", str(sealed)]
+                    [
+                        "seal",
+                        "--ek",
+                        f"{alice}.ek",
+                        "--ek",
+                        f"{bob}.ek",
+                        "--aad",
+                        "cli-aad",
+                        "--in",
+                        str(src),
+                        "--out",
+                        str(sealed),
+                    ]
                 )
             self.assertEqual(rc, 0)
 
@@ -359,20 +691,46 @@ class TestVaultAndCLI(unittest.TestCase):
                 rc = cli.main(["inspect", "--in", str(sealed), "--json"])
             self.assertEqual(rc, 0)
             info = json.loads(buf.getvalue())
-            self.assertEqual(info["algorithm"], "ML-KEM-768")
+            self.assertEqual(info["format"], "MLKMV2")
+            self.assertEqual(info["recipient_count"], 2)
 
             with redirect_stdout(io.StringIO()):
                 rc = cli.main(
-                    ["open", "--dk", f"{prefix}.dk", "--in", str(sealed), "--out", str(restored)]
+                    [
+                        "open",
+                        "--dk",
+                        f"{bob}.dk",
+                        "--aad",
+                        "cli-aad",
+                        "--in",
+                        str(sealed),
+                        "--out",
+                        str(restored),
+                    ]
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(restored.read_bytes(), src.read_bytes())
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = cli.main(["bench", "--alg", "ML-KEM-512", "--iters", "2"])
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(["bench", "--alg", "X-Wing", "--iters", "2"])
             self.assertEqual(rc, 0)
-            self.assertIn("ML-KEM-512", buf.getvalue())
+
+    def test_cli_audit_command(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["audit", "--rounds", "15", "--json"])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["fips203_kat"]["passed"], 12)
+        self.assertEqual(report["rfc7748"]["passed"], 12)
+        self.assertEqual(report["xwing_kat"]["passed"], 3)
+        self.assertTrue(report["cbd"]["ok"])
+        self.assertIn("t_stat", report["timing"])
+
+    def test_audit_api_direct(self) -> None:
+        report = run_audit(timing_rounds=10)
+        self.assertTrue(report["ok"])
 
 
 if __name__ == "__main__":

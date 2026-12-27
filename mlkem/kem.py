@@ -8,7 +8,7 @@ from .sampling import g_hash, h_hash, j_hash
 
 
 def _select_secret(match: bool, primary: bytes, fallback: bytes) -> bytes:
-    mask = 0xFF if match else 0x00
+    mask = (-int(match)) & 0xFF
     inv_mask = mask ^ 0xFF
     return bytes((a & mask) | (b & inv_mask) for a, b in zip(primary, fallback, strict=True))
 
@@ -27,8 +27,13 @@ def validate_decapsulation_key(dk: bytes, params: str | MLKEMParams) -> None:
         raise ValueError(f"{p.name} decapsulation key must be {p.dk_bytes} bytes, got {len(dk)}")
     pke_len = p.dk_pke_bytes
     ek_end = pke_len + p.ek_bytes
+    dk_pke = dk[:pke_len]
     ek = dk[pke_len:ek_end]
     stored_hash = dk[ek_end : ek_end + 32]
+    if not check_modulus_encoding(ek, p.k):
+        raise ValueError(f"{p.name} decapsulation key contains ek coefficient >= 3329")
+    if not check_modulus_encoding(dk_pke, p.k):
+        raise ValueError(f"{p.name} decapsulation key contains dk_pke coefficient >= 3329")
     if not hmac.compare_digest(h_hash(ek), stored_hash):
         raise ValueError(f"{p.name} decapsulation key failed H(ek) integrity check")
 
@@ -78,9 +83,21 @@ def decaps_internal(dk: bytes, ct: bytes, params: str | MLKEMParams) -> bytes:
     return _select_secret(match, k_prime, k_bar)
 
 
+def keygen_seed() -> bytes:
+    return secrets.token_bytes(64)
+
+
+def expand_decapsulation_key(
+    seed64: bytes, params: str | MLKEMParams = "ML-KEM-768"
+) -> tuple[bytes, bytes]:
+    if len(seed64) != 64:
+        raise ValueError(f"seed key must be 64 bytes, got {len(seed64)}")
+    return keygen_internal(seed64[:32], seed64[32:], params)
+
+
 def ml_kem_keygen(params: str | MLKEMParams = "ML-KEM-768") -> tuple[bytes, bytes]:
     p = resolve_params(params)
-    return keygen_internal(secrets.token_bytes(32), secrets.token_bytes(32), p)
+    return expand_decapsulation_key(keygen_seed(), p)
 
 
 def ml_kem_encaps(ek: bytes, params: str | MLKEMParams = "ML-KEM-768") -> tuple[bytes, bytes]:
