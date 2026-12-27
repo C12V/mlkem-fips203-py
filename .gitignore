@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.o
+*.so
+build/
+dist/
+*.egg-info/
+*.db
+*.ek
+*.dk
+*.ct
+*.vault
+.venv/
