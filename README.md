@@ -1,5 +1,7 @@
 # mlkem-fips203-py
 
+[![CI](https://github.com/C12V/mlkem-fips203-py/actions/workflows/ci.yml/badge.svg)](https://github.com/C12V/mlkem-fips203-py/actions/workflows/ci.yml)
+
 Implementacao em Python 3.13 puro (stdlib apenas, zero dependencias externas) do mecanismo de encapsulamento de chaves pos-quantico ML-KEM (NIST FIPS 203), do hibrido pos-quantico X-Wing (`draft-connolly-cfrg-xwing-kem`, X25519 + ML-KEM-768), de um cofre streaming multi-destinatario autenticado (`MLKMV2`, com leitura retrocompatível de `MLKMV1`) e CLI com auto-auditoria contra vetores oficiais.
 
 ## Fundamentacao Tecnica
