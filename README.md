@@ -152,4 +152,4 @@ Os 43 testes cobrem ida e volta da NTT, convolucao negaciclica, codificacao e ar
 
 ## Licença
 
-MIT — 2026 Carlos.
+Apache License 2.0 — Copyright (c) 2026 Carlos (C12V). Consulte [LICENSE](LICENSE) e [NOTICE](NOTICE).
